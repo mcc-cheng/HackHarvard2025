@@ -1,7 +1,7 @@
 # VibeCAD
-HackHarvard 2025
+I built this HackHarvard 2025 and never uploaded it. Saw this in my files and decided to improve it. This was back in November 2025 when coding agents weren't very good so many features were not implemented to their maximum potential. 
 
-Turn a hand-drawn sketch into a 3D model: the frontend sends the sketch to the backend, Gemini writes OpenSCAD code for it, and OpenSCAD renders an STL you can view and download.
+This program was inspired by Tony Stark being able to just wave his hands around and design anything. It turns a hand-drawn sketch into a 3D model: the frontend sends the sketch to the backend, Gemini writes OpenSCAD code for it, and OpenSCAD renders an STL you can view and download.
 
 ## Running it
 
