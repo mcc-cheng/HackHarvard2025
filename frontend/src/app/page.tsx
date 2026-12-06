@@ -1,17 +1,50 @@
 "use client";
 
 import { useState, useRef, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Upload, Palette, Sparkles, ArrowRight, Trash2 } from "lucide-react";
+import { Upload, Palette, Sparkles, ArrowRight, Trash2, Loader2 } from "lucide-react";
+import { API_URL } from "@/lib/api";
+
+// Flatten any image source onto a white background and encode it as PNG, so the
+// backend always gets a format it accepts (and transparent canvases aren't black).
+function toPngBlob(source: CanvasImageSource, width: number, height: number): Promise<Blob> {
+  const out = document.createElement("canvas");
+  out.width = width;
+  out.height = height;
+  const ctx = out.getContext("2d");
+  if (!ctx) return Promise.reject(new Error("Canvas is not supported in this browser"));
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(source, 0, 0, width, height);
+  return new Promise((resolve, reject) =>
+    out.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("Could not encode image"))), "image/png")
+  );
+}
+
+async function fileToPngBlob(file: File): Promise<Blob> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    // Cap the size so phone photos don't produce huge uploads.
+    const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+    return await toPngBlob(bitmap, Math.round(bitmap.width * scale), Math.round(bitmap.height * scale));
+  } finally {
+    bitmap.close();
+  }
+}
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState<'upload' | 'draw'>('upload');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isDrawing, setIsDrawing] = useState(false);
+  const [hasDrawn, setHasDrawn] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const router = useRouter();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -24,9 +57,10 @@ export default function Home() {
     const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
     const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
     
+    // The canvas is displayed at a different size than its pixel buffer.
     return {
-      x: clientX - rect.left,
-      y: clientY - rect.top
+      x: (clientX - rect.left) * (canvas.width / rect.width),
+      y: (clientY - rect.top) * (canvas.height / rect.height)
     };
   }, []);
 
@@ -63,6 +97,7 @@ export default function Home() {
 
     ctx.lineTo(x, y);
     ctx.stroke();
+    setHasDrawn(true);
   }, [isDrawing, getEventPos]);
 
   const stopDrawing = useCallback((e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>) => {
@@ -78,6 +113,7 @@ export default function Home() {
     if (!ctx) return;
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    setHasDrawn(false);
   }, []);
 
   // File upload functionality
@@ -98,10 +134,39 @@ export default function Home() {
     }
   }, []);
 
-  const generateCAD = useCallback(() => {
-    // This will be implemented to send the sketch to the backend
-    console.log('Generating CAD from:', activeTab === 'upload' ? uploadedFile : 'canvas');
-  }, [activeTab, uploadedFile]);
+  const generateCAD = useCallback(async () => {
+    setError(null);
+    setIsGenerating(true);
+    try {
+      let png: Blob;
+      if (activeTab === 'upload') {
+        if (!uploadedFile) throw new Error('Choose an image first');
+        png = await fileToPngBlob(uploadedFile);
+      } else {
+        const canvas = canvasRef.current;
+        if (!canvas) throw new Error('Draw a sketch first');
+        png = await toPngBlob(canvas, canvas.width, canvas.height);
+      }
+
+      const body = new FormData();
+      body.append('image', png, 'sketch.png');
+
+      let res: Response;
+      try {
+        res = await fetch(`${API_URL}/generate`, { method: 'POST', body });
+      } catch {
+        throw new Error(`Could not reach the backend at ${API_URL}. Is it running?`);
+      }
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.model_id) {
+        throw new Error(data?.detail ?? data?.error ?? `Generation failed (HTTP ${res.status})`);
+      }
+      router.push(`/render?id=${encodeURIComponent(data.model_id)}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Something went wrong');
+      setIsGenerating(false);
+    }
+  }, [activeTab, uploadedFile, router]);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-indigo-100 dark:from-slate-900 dark:via-slate-800 dark:to-slate-900">
@@ -145,7 +210,7 @@ export default function Home() {
             <div className="bg-white dark:bg-slate-800 rounded-lg p-1 shadow-lg">
               <Button
                 variant={activeTab === 'upload' ? 'default' : 'ghost'}
-                onClick={() => setActiveTab('upload')}
+                onClick={() => { setActiveTab('upload'); setHasDrawn(false); }}
                 className="px-6 py-3"
               >
                 <Upload className="w-4 h-4 mr-2" />
@@ -267,12 +332,26 @@ export default function Home() {
             <Button
               size="lg"
               onClick={generateCAD}
-              disabled={activeTab === 'upload' ? !uploadedFile : false}
+              disabled={isGenerating || (activeTab === 'upload' ? !uploadedFile : !hasDrawn)}
               className="px-8 py-4 text-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700"
             >
-              Generate 3D CAD Model
-              <ArrowRight className="w-5 h-5 ml-2" />
+              {isGenerating ? (
+                <>
+                  <Loader2 className="w-5 h-5 mr-2 animate-spin" />
+                  Generating… this can take a minute
+                </>
+              ) : (
+                <>
+                  Generate 3D CAD Model
+                  <ArrowRight className="w-5 h-5 ml-2" />
+                </>
+              )}
             </Button>
+            {error && (
+              <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400 max-w-xl mx-auto break-words">
+                {error}
+              </p>
+            )}
           </div>
 
           {/* Features */}
